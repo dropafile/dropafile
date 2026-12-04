@@ -1,17 +1,26 @@
 version: 2
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: "npm"
     directory: "/"
     schedule:
-      interval: "daily"
-    # assignees:
-    #   - dropafile
+      interval: "weekly"
+    assignees:
+      - "charlite"
+    labels:
+      - "dependencies"
+      - "automerge"
     commit-message:
       prefix: "chore"
       include: "scope"
     allow:
       - dependency-type: "direct"
       - dependency-type: "indirect"
+    groups:
+      radix-ui:
+        patterns:
+          - "@radix-ui/*"
+      development-dependencies:
+        dependency-type: "development"
     ignore:
       - dependency-name: "*"
         update-types:
@@ -22,8 +31,15 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    # assignees:
-    #   - dropafile
+    assignees:
+      - "charlite"
+    labels:
+      - "dependencies"
+      - "automerge"
     commit-message:
       prefix: "ci"
       include: "scope"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

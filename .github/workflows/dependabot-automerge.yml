@@ -1,0 +1,151 @@
+name: Dependabot Automerge
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  check_suite:
+    types: [completed]
+
+jobs:
+  automerge:
+    name: Merge when checks pass
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'check_suite' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request')
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+
+    steps:
+      - name: Evaluate and merge Dependabot PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            let sha;
+            let pullSummaries;
+
+            if (context.eventName === 'workflow_run') {
+              const run = context.payload.workflow_run;
+              sha = run.head_sha;
+              const { data: prs } =
+                await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner,
+                  repo,
+                  commit_sha: sha,
+                });
+              pullSummaries = prs.filter((p) => p.state === 'open');
+            } else {
+              const suite = context.payload.check_suite;
+              sha = suite.head_sha;
+              pullSummaries = (suite.pull_requests ?? []).filter(
+                (p) => p.state === 'open',
+              );
+            }
+
+            if (!pullSummaries?.length) {
+              core.info('No open pull request for this event.');
+              return;
+            }
+
+            for (const summary of pullSummaries) {
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: summary.number,
+              });
+
+              if (pr.user.login !== 'dependabot[bot]') {
+                core.info(`PR #${pr.number} is not from Dependabot; skipping.`);
+                continue;
+              }
+
+              const labels = pr.labels.map((label) => label.name);
+              if (!labels.includes('automerge')) {
+                core.info(`PR #${pr.number} lacks automerge label; skipping.`);
+                continue;
+              }
+
+              if (!labels.includes('dependabot-signed')) {
+                core.info(
+                  `PR #${pr.number} is not signed yet (missing dependabot-signed); skipping.`,
+                );
+                continue;
+              }
+
+              if (pr.head.sha !== sha) {
+                core.info(`PR #${pr.number} head SHA mismatch; skipping.`);
+                continue;
+              }
+
+              const { data: rollup } = await github.rest.checks.listSuitesForRef({
+                owner,
+                repo,
+                ref: sha,
+              });
+
+              const suites = rollup.check_suites ?? [];
+              if (suites.length === 0) {
+                core.info(`PR #${pr.number}: no check suites yet; skipping.`);
+                continue;
+              }
+
+              const incomplete = suites.filter(
+                (checkSuite) =>
+                  checkSuite.status !== 'completed' ||
+                  (checkSuite.conclusion !== 'success' &&
+                    checkSuite.conclusion !== 'skipped'),
+              );
+
+              if (incomplete.length > 0) {
+                core.info(
+                  `PR #${pr.number}: waiting for ${incomplete.length} check suite(s).`,
+                );
+                continue;
+              }
+
+              core.info(`Merging dependabot PR #${pr.number} (${pr.title}).`);
+
+              try {
+                await github.rest.pulls.merge({
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                  merge_method: 'squash',
+                });
+              } catch (error) {
+                if (error.status === 405 || error.status === 409) {
+                  core.info(
+                    'Direct merge blocked. Enabling GitHub auto-merge (squash).',
+                  );
+                  await github.graphql(
+                    `mutation ($pullRequestId: ID!) {
+                      enablePullRequestAutoMerge(
+                        input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH }
+                      ) {
+                        pullRequest { autoMergeRequest { enabledAt } }
+                      }
+                    }`,
+                    { pullRequestId: pr.node_id },
+                  );
+                  continue;
+                }
+                throw error;
+              }
+
+              try {
+                await github.rest.git.deleteRef({
+                  owner,
+                  repo,
+                  ref: `heads/${pr.head.ref}`,
+                });
+              } catch (error) {
+                core.warning(`Could not delete branch: ${error.message}`);
+              }
+            }
